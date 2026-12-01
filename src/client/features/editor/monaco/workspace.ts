@@ -150,8 +150,12 @@ let syncRun: Promise<void> | null = null
 const retryAfter = new Map<string, number>()
 /** 连续失败次数，用来把退避从 3 秒拉到 30 秒 */
 const probeFailures = new Map<string, number>()
-/** 已经提示过的「文件过大」版本：避免每轮重复提示，又不推进 baseInfo（那是草稿基准） */
-const oversizeSeen = new Map<string, string>()
+/**
+ * 上次确认超大（>2 MiB）的磁盘版本，形如 `{size, mtimeMs}`。
+ * 与 baseInfo 分开：baseInfo 是「模型内容基于哪一版磁盘」的草稿基准，超大文件不推进它；
+ * 这张表只回答「这个超大版本已经读/提示过了吗」，用来避免每轮重读 2 MiB。
+ */
+const oversizeSeen = new Map<string, { size: number; mtimeMs: number }>()
 let noticeTimer: number | null = null
 
 const TABS_KEY = 'dsv:tabs.v1'
@@ -210,9 +214,40 @@ function publishProblems() {
 /**
  * 一次检查可能同时改好几个模型：`publish` 是全量重渲染 + 写 localStorage + 扫所有模型 markers，
  * 攒到检查结束再发一次就够，不必每个文件发一遍。
+ *
+ * 攒批期间 `publish` 是 no-op，而 `api.stat` / `api.read` 没有超时（远程 SFTP 也可能不回调），
+ * 所以必须设上界：否则一个挂住的请求会让整个工作台 UI 停更，直到它自己结束。
  */
 let deferredPublish = 0
 let publishPending = false
+let deferTimer: number | null = null
+const DEFER_MAX_MS = 5000
+
+function flushDeferredPublish() {
+  if (deferTimer !== null) {
+    window.clearTimeout(deferTimer)
+    deferTimer = null
+  }
+  deferredPublish = 0
+  if (!publishPending) return
+  publishPending = false
+  publish()
+}
+
+function beginDefer() {
+  deferredPublish += 1
+  if (deferTimer !== null) return
+  // 看门狗：超时就强制放开 publish，宁可多渲染一次，也不能让 UI 永久停更
+  deferTimer = window.setTimeout(() => {
+    deferTimer = null
+    if (deferredPublish > 0) flushDeferredPublish()
+  }, DEFER_MAX_MS)
+}
+
+function endDefer() {
+  deferredPublish = Math.max(0, deferredPublish - 1)
+  if (deferredPublish === 0) flushDeferredPublish()
+}
 
 function publish() {
   if (deferredPublish > 0) {
@@ -558,10 +593,12 @@ function applyDiskText(key: string, text: string, file: { size: number; mtimeMs:
 /**
  * 脏标签遇到外部改动：只留痕，用户内容一个字都不动。
  * 提示由调用方聚合（一轮里可能有多个文件同时变），这里只负责状态。
+ *
+ * @returns 是否是新标记：已经标过的冲突不该每轮重新弹提示
  */
-function markConflict(key: string, info: { size: number; mtimeMs: number; deleted?: boolean; dir?: boolean }) {
+function markConflict(key: string, info: { size: number; mtimeMs: number; deleted?: boolean; dir?: boolean }): boolean {
   const tab = tabOf(key)
-  if (!tab || tab.kind !== 'file') return
+  if (!tab || tab.kind !== 'file') return false
   const same =
     tab.externalChange !== undefined &&
     tab.externalChange.size === info.size &&
@@ -569,13 +606,34 @@ function markConflict(key: string, info: { size: number; mtimeMs: number; delete
     tab.externalChange.deleted === info.deleted &&
     tab.externalChange.dir === info.dir
   // 每轮轮询都会走到这里：状态没变就不要重渲染，也不要重写 localStorage
-  if (same) return
+  if (same) return false
   tabs = tabs.map((item) => (item.key === key ? { ...item, externalChange: { ...info } } : item))
   publish()
+  return true
 }
 
-/** 一次检查的结果；notice 只装特殊情况的一句话，普通重载/冲突由调用方聚合 */
-type DiskCheck = { result: 'unchanged' | 'reloaded' | 'conflict' | 'error'; notice?: string }
+/**
+ * 一次检查的结果。
+ * `notice` 只装特殊情况的一句话；`fresh` 表示这次是新发现（冲突是否首次标记），
+ * 调用方只对 fresh 的结果发提示，否则同一句提示会每轮重置计时器、永不消失。
+ */
+type DiskCheck = { result: 'unchanged' | 'reloaded' | 'conflict' | 'error'; notice?: string; fresh?: boolean }
+
+/**
+ * 同一个 key 同时只跑一份检查：`openEntry` 的显式检查与后台那一轮可能撞在一起，
+ * 两份 stat/read 都通过身份校验后各写一次 `setValue`，旧响应后到就会闪回上一版。
+ */
+const inflightChecks = new Map<string, Promise<DiskCheck>>()
+
+function checkTab(key: string, options: { force?: boolean } = {}): Promise<DiskCheck> {
+  const running = inflightChecks.get(key)
+  if (running) return running
+  const run = runCheckTab(key, options).finally(() => {
+    inflightChecks.delete(key)
+  })
+  inflightChecks.set(key, run)
+  return run
+}
 
 /**
  * 检查一个 file 标签的磁盘版本。
@@ -586,7 +644,7 @@ type DiskCheck = { result: 'unchanged' | 'reloaded' | 'conflict' | 'error'; noti
  * 已知限制：远程工作区的 mtime 只有秒级（宿主 remote-fs 用秒 × 1000），
  * 同一秒内、大小不变的两次写入判定不出来。
  */
-async function checkTab(key: string, options: { force?: boolean } = {}): Promise<DiskCheck> {
+async function runCheckTab(key: string, options: { force?: boolean } = {}): Promise<DiskCheck> {
   const tab = tabOf(key)
   const model = models.get(key)
   if (!tab || tab.kind !== 'file' || !model) return { result: 'unchanged' }
@@ -603,14 +661,13 @@ async function checkTab(key: string, options: { force?: boolean } = {}): Promise
     const stat = await api.stat(path)
     if (stat.dir) {
       // 这个位置已经不是那个文件了：按「没了」处理，别让标签继续显示旧内容
-      markConflict(key, { size: 0, mtimeMs: 0, deleted: true, dir: true })
-      return { result: 'conflict', notice: `${name} 已被换成了目录，编辑器里的内容保持不动` }
+      const fresh = markConflict(key, { size: 0, mtimeMs: 0, deleted: true, dir: true })
+      return { result: 'conflict', fresh, notice: fresh ? `${name} 已被换成了目录，编辑器里的内容保持不动` : undefined }
     }
     size = stat.size
     mtimeMs = stat.mtimeMs
     retryAfter.delete(key)
     probeFailures.delete(key)
-    oversizeSeen.delete(key)
   } catch (error) {
     const code = (error as { code?: string }).code
     if (code === 'ENOENT') {
@@ -618,8 +675,8 @@ async function checkTab(key: string, options: { force?: boolean } = {}): Promise
       probeFailures.set(key, failures)
       // 3s → 6s → 12s → 24s → 封顶 30s：删掉的文件不必每 3 秒问一次
       retryAfter.set(key, Date.now() + Math.min(30000, 3000 * 2 ** (failures - 1)))
-      markConflict(key, { size: 0, mtimeMs: 0, deleted: true })
-      return { result: 'conflict' }
+      const fresh = markConflict(key, { size: 0, mtimeMs: 0, deleted: true })
+      return { result: 'conflict', fresh }
     }
     // API 挂了 / EACCES / 403：自动刷新事实上已经停了，提示一次，之后只计数；恢复时清零
     const failures = (probeFailures.get(key) ?? 0) + 1
@@ -634,6 +691,10 @@ async function checkTab(key: string, options: { force?: boolean } = {}): Promise
   // stat 期间标签可能被关掉、模型可能已销毁：Monaco 的版本号 getter 会 assert，读之前必须校验
   if (models.get(key) !== model || model.isDisposed?.() || !tabOf(key)) return { result: 'unchanged' }
 
+  // 上一个确认超大的磁盘版本还是这一份：连 2 MiB 都不必再读一遍
+  const oversize = oversizeSeen.get(key)
+  if (oversize && oversize.size === size && oversize.mtimeMs === mtimeMs) return { result: 'unchanged' }
+
   const base = baseInfo.get(key)
   if (base && base.size === size && base.mtimeMs === mtimeMs) {
     // 磁盘又回到模型基于的版本（外部改动被撤销、被删的文件又回来了）：冲突标记不再成立
@@ -645,8 +706,7 @@ async function checkTab(key: string, options: { force?: boolean } = {}): Promise
   }
 
   if (model.getAlternativeVersionId() !== savedVersion.get(key)) {
-    markConflict(key, { size, mtimeMs })
-    return { result: 'conflict' }
+    return { result: 'conflict', fresh: markConflict(key, { size, mtimeMs }) }
   }
 
   let file: ReadResult
@@ -663,19 +723,23 @@ async function checkTab(key: string, options: { force?: boolean } = {}): Promise
   const current = models.get(key)
   if (!current || current !== model || current.isDisposed?.() || !tabOf(key)) return { result: 'unchanged' }
   if (current.getAlternativeVersionId() !== savedVersion.get(key)) {
-    markConflict(key, { size: file.size, mtimeMs: file.mtimeMs ?? mtimeMs })
-    return { result: 'conflict' }
+    return { result: 'conflict', fresh: markConflict(key, { size: file.size, mtimeMs: file.mtimeMs ?? mtimeMs }) }
   }
   if (file.binary) {
-    markConflict(key, { size: file.size, mtimeMs: file.mtimeMs ?? mtimeMs })
-    return { result: 'conflict', notice: `${name} 现在是二进制文件，编辑器里的内容保持不动` }
+    const fresh = markConflict(key, { size: file.size, mtimeMs: file.mtimeMs ?? mtimeMs })
+    return {
+      result: 'conflict',
+      fresh,
+      notice: fresh ? `${name} 现在是二进制文件，编辑器里的内容保持不动` : undefined
+    }
   }
   if (file.truncated) {
     // 截断文本只是前 2 MiB：灌进模型会静默毁掉用户看到的完整内容。
-    // baseInfo 是草稿基准，这里不推进它（模型内容没跟着变），只按版本号抑制重复提示
-    const signature = `${file.size}:${file.mtimeMs ?? mtimeMs}`
-    const first = oversizeSeen.get(key) !== signature
-    oversizeSeen.set(key, signature)
+    // baseInfo 是草稿基准，这里不推进它（模型内容没跟着变）；记下这个磁盘版本，
+    // 下一轮在 read 之前就能短路掉，不必每 3 秒重传 2 MiB
+    const version = { size: file.size, mtimeMs: file.mtimeMs ?? mtimeMs }
+    const first = oversizeSeen.get(key)?.size !== version.size || oversizeSeen.get(key)?.mtimeMs !== version.mtimeMs
+    oversizeSeen.set(key, version)
     tabs = tabs.map((item) => (item.key === key ? { ...item, size: file.size, truncated: true, readOnly: true } : item))
     publish()
     return { result: 'unchanged', notice: first ? `${name} 超过 2 MiB，已截断，磁盘改动不会自动重载` : undefined }
@@ -696,7 +760,7 @@ async function checkOpenTabs(): Promise<void> {
   let firstNotice: string | null = null
 
   // 有界并发 + 一轮一次 publish：一批里可能同时改好几个模型
-  deferredPublish += 1
+  beginDefer()
   try {
     for (let index = 0; index < keys.length; index += CHECK_BATCH) {
       const batch = keys.slice(index, index + CHECK_BATCH)
@@ -718,15 +782,11 @@ async function checkOpenTabs(): Promise<void> {
         const name = tabOf(item.key)?.name
         if (item.check.notice && !firstNotice) firstNotice = item.check.notice
         if (item.check.result === 'reloaded' && name) reloaded.push(name)
-        if (item.check.result === 'conflict' && name) conflicts.push(name)
+        if (item.check.result === 'conflict' && name && item.check.fresh !== false) conflicts.push(name)
       }
     }
   } finally {
-    deferredPublish -= 1
-    if (deferredPublish === 0 && publishPending) {
-      publishPending = false
-      publish()
-    }
+    endDefer()
   }
 
   // 一轮只发一句：多条提示互相覆盖，用户最后只看到其中一条
@@ -752,6 +812,119 @@ async function probeDisk(path: string): Promise<DiskProbe> {
   } catch (error) {
     if ((error as { code?: string }).code === 'ENOENT') return { kind: 'missing' }
     return { kind: 'unknown', message: error instanceof Error ? error.message : String(error) }
+  }
+}
+
+/** 宿主错误码 → 人话；未知码保留原文，至少不把 `is a directory` 直接甩给用户 */
+function errorText(error: unknown): string {
+  const code = (error as { code?: string }).code
+  if (code === 'is-dir') return '这个位置现在是一个目录'
+  if (code === 'too-large') return '文件太大，宿主拒绝了这次写入'
+  if (code === 'ENOENT') return '文件已不在磁盘上'
+  if (code === 'outside') return '路径不在工作区内'
+  return error instanceof Error ? error.message : String(error)
+}
+
+/** 用户主动放弃自己的修改，按磁盘内容重开这个标签 */
+async function reloadTabFromDisk(key: string) {
+  const tab = tabOf(key)
+  const model = models.get(key)
+  if (!tab || tab.kind !== 'file' || !model) return
+  if (model.getAlternativeVersionId() !== savedVersion.get(key)) {
+    if (!window.confirm(`重新加载 ${tab.name} 会丢弃未保存的修改，确定继续？`)) return
+  }
+  try {
+    const file = await api.read(tab.path)
+    if (file.binary) {
+      setStatus('error', `${tab.name} 是二进制文件，编辑器只处理文本`)
+      return
+    }
+    if (file.truncated) {
+      setStatus('error', `${tab.name} 超过 2 MiB，读到的是截断内容，不重载`)
+      return
+    }
+    applyDiskText(key, file.text, { size: file.size, mtimeMs: file.mtimeMs ?? 0 })
+    setStatus('ready', null)
+    setNotice(`已重新加载 ${tab.name}`)
+  } catch (error) {
+    // 删除态不从 TabBar 提供入口，但命令面板和右键菜单仍可能走到这里：给一句人话
+    const code = (error as { code?: string }).code
+    if (code === 'ENOENT') {
+      setStatus('error', `${tab.name} 已不在磁盘上，无法重新加载`)
+      return
+    }
+    if (code === 'is-dir') {
+      setStatus('error', `${tab.name} 现在是一个目录，无法重新加载`)
+      return
+    }
+    setStatus('error', `重新加载失败：${errorText(error)}`)
+  }
+}
+
+/**
+ * 保存一个标签（模块内部实现，公共入口只有 `workspace.save` / `workspace.saveAll`）。
+ *
+ * 写盘前一定先 `stat` 一次：`tab.externalChange` 只由后台检查写入，而检查最多 3s 一次、
+ * 关窗或退避期间完全不跑 —— 只信这个标记，外部改动后立刻 Ctrl+S 仍会静默覆盖。
+ * 标记降级为 UI 提示，闸门是这次真实的 stat。
+ *
+ * 已知残留：stat 与 write 之间仍有毫秒级窗口，外部写入撞进去仍会被覆盖。彻底消除需要
+ * 宿主提供 compare-and-swap（写时带 expected size/mtime，不一致回 409），而本 issue 限定
+ * 不新增后端 API；写后回读只能发现冲突、无法回滚，还要多一次远程往返，不划算。
+ *
+ * @param options.confirm 是否弹覆盖确认（`saveAll` 在外面聚合问过一次，这里传 false）
+ * @param options.probe 复用调用方刚做过的探测，避免批量保存对每个文件探两次
+ * @returns 是否写盘成功（干净标签按磁盘重载也算成功）
+ */
+async function saveTab(key: string, options: { confirm: boolean; probe?: DiskProbe }): Promise<boolean> {
+  const model = models.get(key)
+  const tab = tabOf(key)
+  if (!model || !tab || tab.readOnly) return false
+
+  const probe = options.probe ?? (await probeDisk(tab.path))
+  if (probe.kind === 'unknown') {
+    setStatus('error', `无法确认磁盘版本，已取消保存：${probe.message}`)
+    return false
+  }
+  const changed = diskChanged(baseInfo.get(key), probe)
+  if (!changed && !tab.dirty) return false
+
+  // 干净标签没有内容要保存：磁盘变了就按磁盘重载，别把打开时的旧内容写回去覆盖它
+  if (!tab.dirty && probe.kind === 'file' && changed) {
+    await reloadTabFromDisk(key)
+    return true
+  }
+  // 删除 / 换成目录时仍然写盘：这是「用编辑器里的内容重建文件」的显式动作
+  if (changed && options.confirm) {
+    const message =
+      probe.kind === 'missing'
+        ? `${tab.name} 已不在磁盘上（可能被删除或换成了目录），继续保存会重新创建它。确定保存？`
+        : `${tab.name} 在磁盘上已被外部修改，继续保存会覆盖这些改动（也可以先「从磁盘重新加载」放弃自己的修改）。确定覆盖？`
+    if (!window.confirm(message)) {
+      setNotice('已取消保存：磁盘内容与打开时不同')
+      return false
+    }
+  }
+
+  setStatus('loading', '保存中…')
+  try {
+    const result = await api.write(tab.path, model.getValue())
+    savedVersion.set(key, model.getAlternativeVersionId())
+    baseInfo.set(key, { size: result.size, mtimeMs: result.mtimeMs })
+    removeDraft(key)
+    // 写成功说明文件在（或被重新创建），失败退避立即作废
+    retryAfter.delete(key)
+    probeFailures.delete(key)
+    oversizeSeen.delete(key)
+    tabs = tabs.map((item) =>
+      item.key === key ? { ...item, dirty: false, size: result.size, externalChange: undefined } : item
+    )
+    setStatus('ready', `已保存 ${tab.name}`)
+    publish()
+    return true
+  } catch (error) {
+    setStatus('error', `保存失败：${errorText(error)}`)
+    return false
   }
 }
 
@@ -1325,72 +1498,27 @@ export const workspace = {
     }
   },
 
-  /**
-   * 保存一个标签。
-   *
-   * 写盘前一定先 `stat` 一次：`tab.externalChange` 只由后台检查写入，而检查最多 3s 一次、
-   * 关窗或退避期间完全不跑 —— 只信这个标记，外部改动后立刻 Ctrl+S 仍会静默覆盖。
-   * 标记降级为 UI 提示，闸门是这次真实的 stat。
-   *
-   * @param options.ask 为 false 时不再逐个弹确认（批量保存在外面聚合问过一次）
-   * @returns 是否真的写盘成功
-   */
-  async save(key: string, options: { ask?: boolean } = {}): Promise<boolean> {
-    const model = models.get(key)
-    const tab = tabOf(key)
-    if (!model || !tab || tab.readOnly) return false
-
-    const probe = await probeDisk(tab.path)
-    if (probe.kind === 'unknown') {
-      setStatus('error', `无法确认磁盘版本，已取消保存：${probe.message}`)
-      return false
-    }
-    if (diskChanged(baseInfo.get(key), probe) && options.ask !== false) {
-      const message =
-        probe.kind === 'missing'
-          ? `${tab.name} 已不在磁盘上（可能被删除或换成了目录），继续保存会重新创建它。确定保存？`
-          : `${tab.name} 在磁盘上已被外部修改，继续保存会覆盖这些改动（也可以先「从磁盘重新加载」放弃自己的修改）。确定覆盖？`
-      if (!window.confirm(message)) {
-        setNotice('已取消保存：磁盘内容与打开时不同')
-        return false
-      }
-    }
-
-    setStatus('loading', '保存中…')
-    try {
-      const result = await api.write(tab.path, model.getValue())
-      savedVersion.set(key, model.getAlternativeVersionId())
-      baseInfo.set(key, { size: result.size, mtimeMs: result.mtimeMs })
-      removeDraft(key)
-      // 写成功说明文件在（或被重新创建），失败退避立即作废
-      retryAfter.delete(key)
-      probeFailures.delete(key)
-      oversizeSeen.delete(key)
-      tabs = tabs.map((item) =>
-        item.key === key ? { ...item, dirty: false, size: result.size, externalChange: undefined } : item
-      )
-      setStatus('ready', `已保存 ${tab.name}`)
-      publish()
-      return true
-    } catch (error) {
-      setStatus('error', `保存失败：${error instanceof Error ? error.message : String(error)}`)
-      return false
-    }
+  /** 保存当前标签；干净标签在磁盘变了时按磁盘重载，而不是把旧内容写回去 */
+  save(key: string): Promise<boolean> {
+    return saveTab(key, { confirm: true })
   },
 
   /**
    * 保存全部脏标签（只读标签跳过）。
    *
    * 冲突文件先探一遍磁盘、聚合成一次确认：批量保存里逐个弹窗会点不完。
+   * 探测结果直接交给 `saveTab` 复用，远程工作区不会对每个文件探两次。
    * 计数按真实写盘结果统计，取消/失败的文件不能算进「已保存」。
    */
   async saveAll() {
     const dirty = tabs.filter((tab) => tab.dirty && !tab.readOnly)
     if (dirty.length === 0) return
 
+    const probes = new Map<string, DiskProbe>()
     const risky: string[] = []
     for (const tab of dirty) {
       const probe = await probeDisk(tab.path)
+      probes.set(tab.key, probe)
       if (probe.kind === 'unknown') {
         setStatus('error', `无法确认 ${tab.name} 的磁盘版本，已取消保存全部`)
         return
@@ -1409,8 +1537,8 @@ export const workspace = {
 
     let saved = 0
     for (const tab of dirty) {
-      // 上面已聚合确认过；这里只保留写盘前的新鲜校验，不再逐个弹窗
-      if (await workspace.save(tab.key, { ask: false })) saved += 1
+      // 上面已聚合确认过，探测结果也一并复用
+      if (await saveTab(tab.key, { confirm: false, probe: probes.get(tab.key) })) saved += 1
     }
     setNotice(saved === dirty.length ? `已保存 ${saved} 个文件` : `已保存 ${saved} / ${dirty.length} 个文件`)
   },
@@ -1567,33 +1695,7 @@ export const workspace = {
 
   /** 用户主动放弃自己的修改，按磁盘内容重开这个标签 */
   async reloadFromDisk(key: string) {
-    const tab = tabOf(key)
-    const model = models.get(key)
-    if (!tab || tab.kind !== 'file' || !model) return
-    if (model.getAlternativeVersionId() !== savedVersion.get(key)) {
-      if (!window.confirm(`重新加载 ${tab.name} 会丢弃未保存的修改，确定继续？`)) return
-    }
-    try {
-      const file = await api.read(tab.path)
-      if (file.binary) {
-        setStatus('error', `${tab.name} 是二进制文件，编辑器只处理文本`)
-        return
-      }
-      if (file.truncated) {
-        setStatus('error', `${tab.name} 超过 2 MiB，读到的是截断内容，不重载`)
-        return
-      }
-      applyDiskText(key, file.text, { size: file.size, mtimeMs: file.mtimeMs ?? 0 })
-      setStatus('ready', null)
-      setNotice(`已重新加载 ${tab.name}`)
-    } catch (error) {
-      // 删除态不从 TabBar 提供入口，但命令面板和右键菜单仍可能走到这里：给一句人话
-      if ((error as { code?: string }).code === 'ENOENT') {
-        setStatus('error', `${tab.name} 已不在磁盘上，无法重新加载`)
-        return
-      }
-      setStatus('error', `重新加载失败：${error instanceof Error ? error.message : String(error)}`)
-    }
+    await reloadTabFromDisk(key)
   },
 
   isEmpty() {
