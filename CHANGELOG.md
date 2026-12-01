@@ -5,9 +5,56 @@ Format loosely follows [Keep a Changelog](https://keepachangelog.com/); versions
 
 Per-release cadence: feature work lands on `main` without version bumps; the version and the git tag are created
 only when a release is actually published. Intermediate iterations are collapsed into the release they belong to.
+Unreleased entries accumulate under `## Unreleased` and are folded into the version they ship with.
 
 Version format: `MAJOR.MINOR.PATCH` where **PATCH starts at 10** (10, 11, 12 … 99) and always has two digits.
 When patch reaches 99 the minor is bumped and patch restarts at 10 (`1.1.99` → `1.2.10`).
+
+## Unreleased
+
+### Fixed
+
+- 编辑器：已打开的文件在磁盘上被外部改动（`git checkout` / `git pull` / 别的编辑器或 agent 写盘）后
+  不再需要关掉标签重开。窗口重新获得焦点、页面重新可见、从速览恢复以及 3 秒一次的低频轮询都会比对
+  `stat` 的 `{size, mtimeMs}`：干净标签直接按磁盘内容重载（保持光标与滚动、清掉草稿），脏标签只记冲突、
+  绝不覆盖用户内容（#8）
+- 脏标签遇到外部改动时，标签上标出「磁盘已变更」并提供「重新加载」入口（右键菜单与命令面板同样可用）；
+  这类标签保存前必须先确认，不会静默把旧内容写回去覆盖外部修改（#8）
+- 保存前的冲突判定不依赖后台检查留下的标记：每次保存都会重新 `stat` 一次磁盘版本，所以后台轮询还没跑到
+  （页面不可见、窗口关闭、退避期内）时按 Ctrl+S 也不会静默覆盖外部改动（#8）
+- 「保存全部」按真实写盘结果计数，冲突文件聚合成一次确认，取消的不会再被算成「已保存 N 个文件」
+- 自动刷新失败（宿主 API 不可用、`EACCES`、403 等）时给一次「自动刷新暂时不可用」的提示，不再无声失效；
+  工作台窗口关闭后也不再继续轮询磁盘
+- 已删除 / 被换成目录的文件不再提供点下去必然失败的「重新加载」入口，提示文案也不再直接抛 Node 原始错误；
+  只有**脏**标签保存会重新创建文件（干净标签按保存不再复活被 `git rm` 掉的文件），内容始终保留
+- 保存前会重新 `stat` 磁盘版本，所以「磁盘没变」时干净标签按 Ctrl+S **完全不写盘**（不再无谓刷新 mtime）；
+  只读标签（超过 2 MiB 已截断）按保存会明确提示「不会写回」，不再静默无操作
+- 按磁盘内容重载会清掉该文件的撤销历史（Monaco 固有行为）：后台重载、手动重新加载、以及干净标签按
+  Ctrl+S 触发的重载都是如此，Ctrl+Z / 重做回不到重载前的内容；内容其实没变（`touch` / `git checkout`
+  到同一份内容）时不重写模型，撤销栈不受影响
+- 文件被删除后不再每轮轮询都去 `stat`：按 3s → 6s → 12s → 24s → 封顶 30s 退避，内容留在标签里，
+  脏标签保存即重新创建文件（#8）
+- 超过 2 MiB 的只读标签只按磁盘版本记账，不再每轮重读 2 MiB（本地与远程一致，远程不再每 3 秒传一次
+  2 MiB）；「已截断」的提示也只出一次
+- 保存前的版本核对比轮询更保守：拿不到 `mtime` 时一律要求确认（轮询那边只是多重读一次，能自愈），
+  避免「新客户端 + 旧宿主」这类组合在远程工作区静默覆盖外部改动
+- 远程工作区的 `read` / `write` 现在回填服务端真实 `mtime`（各多一次 SFTP `stat`，相对整文件传输可忽略）；
+  此前 `read` 固定返回 0、`write` 返回本机 `Date.now()`，与 `stat` 的服务端时间永不相等，导致远程
+  「磁盘没变」这个判定恒为假 —— 每个干净标签每 3 秒整文件重读一次，脏标签每次 Ctrl+S 都弹覆盖确认
+- 干净标签在磁盘变了时按 Ctrl+S 会按磁盘内容重载，而不是把打开时的旧内容写回去覆盖外部修改
+- 冲突提示不再每轮重复弹出（只在新发现冲突时提示一次）；「保存全部」复用探测结果，远程不再对每个文件
+  探两次磁盘；`is a directory` / `too large` 之类的宿主错误码也翻成了中文提示
+- 后台检查挂住时（`stat`/`read` 没有超时）不会再把工作台 UI 的刷新永久压住：攒批刷新最多 5 秒就会强制放行
+
+### Known limits
+
+- 远程工作区的 `mtime` 只有秒级（宿主按秒 × 1000 返回），同一秒内、大小不变的两次写入可能漏检；
+  本地工作区是毫秒级
+- 拿不到 `mtime` 时（旧宿主、或读完到取时间之间文件被删）版本比较退化成只比 `size`：
+  此时同一大小的改动检测不到，会等下一次真正改变大小时才同步；保存前会先要求确认一次
+  （「无法确认是否被改过」），避免在不知道磁盘状态时静默覆盖
+- 保存前的磁盘校验与写盘之间仍有毫秒级窗口，外部写入撞进这个窗口仍可能被覆盖。彻底消除需要宿主支持
+  compare-and-swap（写入时带 expected size/mtime，不一致就返回冲突），而本 issue 限定不新增后端 API
 
 ## 1.1.13 — 2026.11.22
 
