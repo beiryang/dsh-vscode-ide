@@ -894,7 +894,10 @@ async function saveTab(key: string, options: { confirm: boolean; probe?: DiskPro
     setStatus('error', `无法确认磁盘版本，已取消保存：${probe.message}`)
     return false
   }
-  const changed = diskChanged(baseInfo.get(key), probe)
+  const base = baseInfo.get(key)
+  const changed = diskChanged(base, probe)
+  // 没有可信 mtime 时，别说成「已被外部修改」——我们其实不知道
+  const unknownVersion = probe.kind === 'file' && ((base?.mtimeMs ?? 0) <= 0 || probe.mtimeMs <= 0)
   if (!changed && !tab.dirty) return false
 
   // 文件已经不在：只有脏标签才有「重建」的意义，干净标签按保存不该复活被删掉的文件
@@ -911,7 +914,9 @@ async function saveTab(key: string, options: { confirm: boolean; probe?: DiskPro
     const message =
       probe.kind === 'missing'
         ? `${tab.name} 已不在磁盘上（可能被删除或换成了目录），继续保存会重新创建它。确定保存？`
-        : `${tab.name} 在磁盘上已被外部修改，继续保存会覆盖这些改动（也可以先「从磁盘重新加载」放弃自己的修改）。确定覆盖？`
+        : unknownVersion
+          ? `${tab.name} 的磁盘版本无法确认是否被改过（拿不到修改时间），继续保存可能覆盖外部改动。确定保存？`
+          : `${tab.name} 在磁盘上已被外部修改，继续保存会覆盖这些改动（也可以先「从磁盘重新加载」放弃自己的修改）。确定覆盖？`
     if (!window.confirm(message)) {
       setNotice('已取消保存：磁盘内容与打开时不同')
       return false
@@ -957,10 +962,20 @@ function sameVersion(
   return a.mtimeMs === b.mtimeMs
 }
 
-/** 磁盘还是不是模型基于的那一份；探测不到也算变了，宁可多问一次 */
+/**
+ * 磁盘还是不是模型基于的那一份 —— **保存闸门专用**。
+ *
+ * 这里刻意保守：拿不到 mtime 也算「变了」，宁可多问一次确认。
+ * 与轮询用的 sameVersion 方向相反，因为两侧代价不对称：
+ * 轮询误判「变了」只是多重读一次文件、还能自愈；保存误判「没变」就是静默覆盖，
+ * 正是本 issue 要消灭的情形。正常路径（两侧都有 mtime）照样是严格比较，不多问。
+ */
 function diskChanged(base: { size: number; mtimeMs: number } | undefined, probe: DiskProbe): boolean {
   if (probe.kind !== 'file') return true
-  return !sameVersion(base, probe)
+  if (!base) return true
+  if (base.size !== probe.size) return true
+  if (base.mtimeMs <= 0 || probe.mtimeMs <= 0) return true
+  return base.mtimeMs !== probe.mtimeMs
 }
 
 /** 单飞加载 Monaco；失败时把完整错误打到控制台，UI 只留一句可点的提示 */
@@ -1555,7 +1570,7 @@ export const workspace = {
     }
     if (risky.length > 0) {
       const ok = window.confirm(
-        `${risky.length} 个文件在磁盘上已被修改或删除，继续保存会覆盖/重新创建它们。确定保存全部？`
+        `${risky.length} 个文件可能已被外部修改（或无法确认版本），继续保存会覆盖/重新创建它们。确定保存全部？`
       )
       if (!ok) {
         setNotice('已取消保存全部')
