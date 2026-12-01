@@ -693,10 +693,10 @@ async function runCheckTab(key: string, options: { force?: boolean } = {}): Prom
 
   // 上一个确认超大的磁盘版本还是这一份：连 2 MiB 都不必再读一遍
   const oversize = oversizeSeen.get(key)
-  if (oversize && oversize.size === size && oversize.mtimeMs === mtimeMs) return { result: 'unchanged' }
+  if (sameVersion(oversize, { size, mtimeMs })) return { result: 'unchanged' }
 
   const base = baseInfo.get(key)
-  if (base && base.size === size && base.mtimeMs === mtimeMs) {
+  if (sameVersion(base, { size, mtimeMs })) {
     // 磁盘又回到模型基于的版本（外部改动被撤销、被删的文件又回来了）：冲突标记不再成立
     if (tabOf(key)?.externalChange) {
       tabs = tabs.map((item) => (item.key === key ? { ...item, externalChange: undefined } : item))
@@ -826,38 +826,41 @@ function errorText(error: unknown): string {
 }
 
 /** 用户主动放弃自己的修改，按磁盘内容重开这个标签 */
-async function reloadTabFromDisk(key: string) {
+async function reloadTabFromDisk(key: string): Promise<boolean> {
   const tab = tabOf(key)
   const model = models.get(key)
-  if (!tab || tab.kind !== 'file' || !model) return
+  if (!tab || tab.kind !== 'file' || !model) return false
   if (model.getAlternativeVersionId() !== savedVersion.get(key)) {
-    if (!window.confirm(`重新加载 ${tab.name} 会丢弃未保存的修改，确定继续？`)) return
+    if (!window.confirm(`重新加载 ${tab.name} 会丢弃未保存的修改，确定继续？`)) return false
   }
   try {
     const file = await api.read(tab.path)
     if (file.binary) {
       setStatus('error', `${tab.name} 是二进制文件，编辑器只处理文本`)
-      return
+      return false
     }
     if (file.truncated) {
-      setStatus('error', `${tab.name} 超过 2 MiB，读到的是截断内容，不重载`)
-      return
+      // 也用于「保存触发的更新」：措辞对两种入口都成立
+      setStatus('error', `${tab.name} 超过 2 MiB，已截断，无法按磁盘内容更新`)
+      return false
     }
     applyDiskText(key, file.text, { size: file.size, mtimeMs: file.mtimeMs ?? 0 })
     setStatus('ready', null)
     setNotice(`已重新加载 ${tab.name}`)
+    return true
   } catch (error) {
     // 删除态不从 TabBar 提供入口，但命令面板和右键菜单仍可能走到这里：给一句人话
     const code = (error as { code?: string }).code
     if (code === 'ENOENT') {
       setStatus('error', `${tab.name} 已不在磁盘上，无法重新加载`)
-      return
+      return false
     }
     if (code === 'is-dir') {
       setStatus('error', `${tab.name} 现在是一个目录，无法重新加载`)
-      return
+      return false
     }
     setStatus('error', `重新加载失败：${errorText(error)}`)
+    return false
   }
 }
 
@@ -879,7 +882,12 @@ async function reloadTabFromDisk(key: string) {
 async function saveTab(key: string, options: { confirm: boolean; probe?: DiskProbe }): Promise<boolean> {
   const model = models.get(key)
   const tab = tabOf(key)
-  if (!model || !tab || tab.readOnly) return false
+  if (!model || !tab) return false
+  if (tab.readOnly) {
+    // 只读标签（超过 2 MiB 被截断）按保存不能静默无操作，否则用户以为存上了
+    setNotice(`${tab.name} 是只读标签（超过 2 MiB 已截断），不会写回`)
+    return false
+  }
 
   const probe = options.probe ?? (await probeDisk(tab.path))
   if (probe.kind === 'unknown') {
@@ -889,10 +897,14 @@ async function saveTab(key: string, options: { confirm: boolean; probe?: DiskPro
   const changed = diskChanged(baseInfo.get(key), probe)
   if (!changed && !tab.dirty) return false
 
+  // 文件已经不在：只有脏标签才有「重建」的意义，干净标签按保存不该复活被删掉的文件
+  if (probe.kind === 'missing' && !tab.dirty) {
+    setStatus('error', `${tab.name} 已不在磁盘上，无法保存`)
+    return false
+  }
   // 干净标签没有内容要保存：磁盘变了就按磁盘重载，别把打开时的旧内容写回去覆盖它
   if (!tab.dirty && probe.kind === 'file' && changed) {
-    await reloadTabFromDisk(key)
-    return true
+    return reloadTabFromDisk(key)
   }
   // 删除 / 换成目录时仍然写盘：这是「用编辑器里的内容重建文件」的显式动作
   if (changed && options.confirm) {
@@ -928,11 +940,27 @@ async function saveTab(key: string, options: { confirm: boolean; probe?: DiskPro
   }
 }
 
+/**
+ * 两个「磁盘版本」是否相同。
+ *
+ * 远程工作区的 read 拿不到 mtime 时宿主会回 0（旧宿主），而 stat 是服务端整秒 × 1000：
+ * 拿 0 跟真实值做 `===` 永远不成立，量级上等于「每轮都算变了」—— 每 3 秒重读整个文件。
+ * 任一侧未知（<= 0）时只信 size，与 CHANGELOG 的远程已知限制同一口径。
+ */
+function sameVersion(
+  a: { size: number; mtimeMs: number } | undefined,
+  b: { size: number; mtimeMs: number } | undefined
+): boolean {
+  if (!a || !b) return false
+  if (a.size !== b.size) return false
+  if (a.mtimeMs <= 0 || b.mtimeMs <= 0) return true
+  return a.mtimeMs === b.mtimeMs
+}
+
 /** 磁盘还是不是模型基于的那一份；探测不到也算变了，宁可多问一次 */
 function diskChanged(base: { size: number; mtimeMs: number } | undefined, probe: DiskProbe): boolean {
   if (probe.kind !== 'file') return true
-  if (!base) return true
-  return base.size !== probe.size || base.mtimeMs !== probe.mtimeMs
+  return !sameVersion(base, probe)
 }
 
 /** 单飞加载 Monaco；失败时把完整错误打到控制台，UI 只留一句可点的提示 */
