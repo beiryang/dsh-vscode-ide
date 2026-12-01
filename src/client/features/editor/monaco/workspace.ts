@@ -259,11 +259,32 @@ function setStatus(phase: WorkspaceStatus['phase'], message: string | null) {
   publish()
 }
 
+/**
+ * 销毁某个文件的模型之前，先把右侧分屏与它的绑定解开。
+ *
+ * `secondary` 只记模型 key，`syncSecondary()` 靠它去 `models` 里取模型；模型删了却不清分屏，
+ * 编辑器就一直握着一个已销毁的模型，表现是分屏静默空白、而标题还挂着那个文件名。
+ *
+ * 与公开的 `detachSecondary()` 不同：那个拆的是编辑器容器，这个只解一个模型的绑定。
+ * 必须在 `dispose()` **之前**调用，且调用方负责随后的 `publish()`。
+ */
+function detachSecondaryModel(key: string) {
+  if (!secondary || secondary.key !== key) return
+  secondary = null
+  try {
+    editor2?.setModel(null)
+  } catch {
+    /* ignore */
+  }
+}
+
 /** 无条件关闭（脏检查由调用方负责）；不会为空活动标签做兜底 */
 function forceClose(key: string) {
   const tab = tabOf(key)
   if (!tab) return
   const index = tabs.findIndex((item) => item.key === key)
+  // 预览标签被替换时会走到这里：分屏里可能正显示同一个文件
+  detachSecondaryModel(key)
   try {
     models.get(key)?.dispose()
   } catch {
@@ -1000,6 +1021,9 @@ export const workspace = {
     const dirty = tabs.filter((tab) => tab.dirty)
     if (dirty.length > 0 && !window.confirm(`${dirty.length} 个文件有未保存的修改，确定全部关闭？`)) return
 
+    // 所有模型都会被销毁，分屏不能继续握着其中任何一个
+    if (secondary) detachSecondaryModel(secondary.key)
+
     for (const tab of tabs) {
       try {
         models.get(tab.key)?.dispose()
@@ -1053,15 +1077,9 @@ export const workspace = {
   close(key: string) {
     const tab = tabOf(key)
     if (!tab) return
-    if (secondary && secondary.key === key) {
-      secondary = null
-      try {
-        editor2?.setModel(null)
-      } catch {
-        /* ignore */
-      }
-    }
     if (tab.dirty && !window.confirm(`${tab.name} 有未保存的修改，确定关闭？`)) return
+    // 确认之后再动手：取消关闭不应该把分屏清掉（那会改状态却不 publish）
+    detachSecondaryModel(key)
 
     const index = tabs.findIndex((item) => item.key === key)
     const model = models.get(key)

@@ -9,6 +9,14 @@ only when a release is actually published. Intermediate iterations are collapsed
 Version format: `MAJOR.MINOR.PATCH` where **PATCH starts at 10** (10, 11, 12 … 99) and always has two digits.
 When patch reaches 99 the minor is bumped and patch restarts at 10 (`1.1.99` → `1.2.10`).
 
+## Unreleased
+
+### Fixed
+
+- 右侧分屏在「预览标签被替换」后静默空白：预览替换走 `forceClose`，它销毁了模型却没有松开分屏，
+  `secondary` 仍指向一个已销毁模型（标题还挂着文件名，编辑器已空）。现在 `close` / `forceClose` /
+  `closeAll` 共用同一处松开逻辑（#9）
+
 ## 1.1.13 — 2026.11.22
 
 ### Fixed
