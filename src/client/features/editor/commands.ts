@@ -41,6 +41,15 @@ export function registerEditorCommands(): () => void {
       run: () => workspace.closeAll()
     }),
     registerCommand({
+      id: 'file.reloadFromDisk',
+      title: '从磁盘重新加载当前文件（丢弃修改）',
+      category: '文件',
+      run: () => {
+        const active = workspace.getSnapshot().active
+        if (active) return workspace.reloadFromDisk(active)
+      }
+    }),
+    registerCommand({
       id: 'workbench.clearDrafts',
       title: '清除所有未保存草稿',
       category: '工作台',

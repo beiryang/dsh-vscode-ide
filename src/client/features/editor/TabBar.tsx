@@ -37,6 +37,7 @@ export function TabBar({ tabs, active }: { tabs: WorkspaceTab[]; active: string 
   }
 
   const current = tabs.find((tab) => tab.key === active)
+  const menuTab = menu ? tabs.find((tab) => tab.key === menu.key) : undefined
 
   const openMenu = (event: React.MouseEvent, key: string) => {
     event.preventDefault()
@@ -59,8 +60,11 @@ export function TabBar({ tabs, active }: { tabs: WorkspaceTab[]; active: string 
             draggable: true,
             'data-active': tab.key === active ? 'true' : 'false',
             'data-preview': tab.preview ? 'true' : 'false',
+            'data-conflict': tab.externalChange ? 'true' : 'false',
             'data-drop': dropIndex === index ? 'true' : 'false',
-            title: tab.path,
+            title: tab.externalChange
+              ? `${tab.path}\n${tab.externalChange.deleted ? '文件已从磁盘删除' : '磁盘上的内容在打开期间变了'}`
+              : tab.path,
             onClick: () => workspace.activate(tab.key),
             onDoubleClick: () => workspace.pin(tab.key),
             onContextMenu: (event: React.MouseEvent) => openMenu(event, tab.key),
@@ -119,6 +123,22 @@ export function TabBar({ tabs, active }: { tabs: WorkspaceTab[]; active: string 
           'div',
           { className: 'dsv-tab-meta' },
           current.dirty ? h('span', { className: 'dsv-tab-dirty' }, '未保存') : null,
+          current.externalChange
+            ? h(
+                'span',
+                { className: 'dsv-tab-conflict', title: '磁盘上的内容在打开期间变了' },
+                current.externalChange.deleted ? '磁盘已删除' : '磁盘已变更',
+                h(
+                  'button',
+                  {
+                    className: 'dsv-tab-reload',
+                    title: '放弃编辑器里的修改，按磁盘内容重开',
+                    onClick: () => void workspace.reloadFromDisk(current.key)
+                  },
+                  '重新加载'
+                )
+              )
+            : null,
           h('span', null, sizeText(current.size))
         )
       : null,
@@ -154,7 +174,17 @@ export function TabBar({ tabs, active }: { tabs: WorkspaceTab[]; active: string 
             'button',
             { className: 'dsv-tab-menu-item', onClick: () => { workspace.pin(menu.key); setMenu(null) } },
             '固定（取消预览）'
-          )
+          ),
+          menuTab?.kind === 'file'
+            ? h(
+                'button',
+                {
+                  className: 'dsv-tab-menu-item',
+                  onClick: () => { void workspace.reloadFromDisk(menu.key); setMenu(null) }
+                },
+                '从磁盘重新加载'
+              )
+            : null
         )
       : null
   )

@@ -28,6 +28,9 @@ export function EditorPane() {
   const activeTab = snap.tabs.find((tab) => tab.key === snap.active)
   const isDiff = activeTab?.kind === 'diff'
   const empty = snap.tabs.length === 0
+  const notice = snap.notice
+  const failure = snap.status.phase !== 'ready' ? snap.status.message : null
+  const toast = notice ?? failure
 
   React.useEffect(() => {
     const element = editorRef.current
@@ -62,16 +65,16 @@ export function EditorPane() {
       }),
       h('div', { ref: diffRef, className: 'dsv-diff', style: isDiff ? undefined : { display: 'none' } }),
       empty ? h(Welcome, { loading: snap.status.phase === 'loading' }) : null,
-      snap.status.message && snap.status.phase !== 'ready'
+      toast
         ? h(
             'div',
             {
               className: 'dsv-editor-toast',
-              'data-kind': snap.status.phase,
-              style: snap.status.phase === 'error' ? { cursor: 'pointer' } : undefined,
-              onClick: snap.status.phase === 'error' ? () => workspace.retry() : undefined
+              'data-kind': notice ? 'info' : snap.status.phase,
+              style: !notice && snap.status.phase === 'error' ? { cursor: 'pointer' } : undefined,
+              onClick: !notice && snap.status.phase === 'error' ? () => workspace.retry() : undefined
             },
-            snap.status.message
+            toast
           )
         : null
     )

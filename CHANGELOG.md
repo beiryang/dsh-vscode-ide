@@ -9,6 +9,19 @@ only when a release is actually published. Intermediate iterations are collapsed
 Version format: `MAJOR.MINOR.PATCH` where **PATCH starts at 10** (10, 11, 12 … 99) and always has two digits.
 When patch reaches 99 the minor is bumped and patch restarts at 10 (`1.1.99` → `1.2.10`).
 
+## Unreleased
+
+### Fixed
+
+- 编辑器：已打开的文件在磁盘上被外部改动（`git checkout` / `git pull` / 别的编辑器或 agent 写盘）后
+  不再需要关掉标签重开。窗口重新获得焦点、页面重新可见、从速览恢复以及 3 秒一次的低频轮询都会比对
+  `stat` 的 `{size, mtimeMs}`：干净标签直接按磁盘内容重载（保持光标与滚动、清掉草稿），脏标签只记冲突、
+  绝不覆盖用户内容（#8）
+- 脏标签遇到外部改动时，标签上标出「磁盘已变更」并提供「重新加载」入口（右键菜单与命令面板同样可用）；
+  这类标签保存前必须先确认，不会静默把旧内容写回去覆盖外部修改（#8）
+- 文件被删除后不再每轮轮询都去 `stat`：按 3s → 6s → 12s → 24s → 封顶 30s 退避，内容留在标签里，
+  保存即重新创建文件（#8）
+
 ## 1.1.13 — 2026.11.22
 
 ### Fixed
