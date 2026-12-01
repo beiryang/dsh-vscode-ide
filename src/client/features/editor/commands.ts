@@ -14,7 +14,7 @@ export function registerEditorCommands(): () => void {
       keybinding: 'Ctrl+S',
       run: () => {
         const active = workspace.getSnapshot().active
-        if (active) return workspace.save(active)
+        if (active) void workspace.save(active)
       }
     }),
     registerCommand({

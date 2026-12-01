@@ -173,6 +173,10 @@ export const CSS = `
 
 .dsv-editor-toast[data-kind="info"] { color: var(--dsv-fg); }
 
+/* 错误/加载态与临时提示同时出现时：提示退到第二行，不抢错误的配色 */
+.dsv-editor-toast-notice { margin-top: 4px; color: var(--dsv-fg); }
+.dsv-editor-toast-notice:first-child { margin-top: 0; }
+
 /* 标签与磁盘版本不一致：点还在，但内容已经过时 */
 .dsv-tab[data-conflict="true"] .dsv-tab-dot { background: #d7ba7d; }
 

@@ -5,6 +5,7 @@ Format loosely follows [Keep a Changelog](https://keepachangelog.com/); versions
 
 Per-release cadence: feature work lands on `main` without version bumps; the version and the git tag are created
 only when a release is actually published. Intermediate iterations are collapsed into the release they belong to.
+Unreleased entries accumulate under `## Unreleased` and are folded into the version they ship with.
 
 Version format: `MAJOR.MINOR.PATCH` where **PATCH starts at 10** (10, 11, 12 … 99) and always has two digits.
 When patch reaches 99 the minor is bumped and patch restarts at 10 (`1.1.99` → `1.2.10`).
@@ -19,8 +20,22 @@ When patch reaches 99 the minor is bumped and patch restarts at 10 (`1.1.99` →
   绝不覆盖用户内容（#8）
 - 脏标签遇到外部改动时，标签上标出「磁盘已变更」并提供「重新加载」入口（右键菜单与命令面板同样可用）；
   这类标签保存前必须先确认，不会静默把旧内容写回去覆盖外部修改（#8）
+- 保存前的冲突判定不依赖后台检查留下的标记：每次保存都会重新 `stat` 一次磁盘版本，所以后台轮询还没跑到
+  （页面不可见、窗口关闭、退避期内）时按 Ctrl+S 也不会静默覆盖外部改动（#8）
+- 「保存全部」按真实写盘结果计数，冲突文件聚合成一次确认，取消的不会再被算成「已保存 N 个文件」
+- 自动刷新失败（宿主 API 不可用、`EACCES`、403 等）时给一次「自动刷新暂时不可用」的提示，不再无声失效；
+  工作台窗口关闭后也不再继续轮询磁盘
+- 已删除 / 被换成目录的文件不再提供点下去必然失败的「重新加载」入口，提示文案也不再直接抛 Node 原始错误；
+  删除态保存会重新创建文件，标签内容保留
+- 按磁盘内容重载会清掉该文件的撤销历史（Monaco 固有行为），Ctrl+Z 回不到重载前的内容；内容其实没变
+  （`touch` / `git checkout` 到同一份内容）时不重写模型，撤销栈不受影响
 - 文件被删除后不再每轮轮询都去 `stat`：按 3s → 6s → 12s → 24s → 封顶 30s 退避，内容留在标签里，
   保存即重新创建文件（#8）
+
+### Known limits
+
+- 远程工作区的 `mtime` 只有秒级（宿主按秒 × 1000 返回），同一秒内、大小不变的两次写入可能漏检；
+  本地工作区是毫秒级
 
 ## 1.1.13 — 2026.11.22
 
