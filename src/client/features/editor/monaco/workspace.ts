@@ -358,6 +358,9 @@ function detachSecondaryModel(key: string) {
     editor2?.setModel(null)
   } catch {
     /* ignore */
+  }
+}
+
 /** 临时提示：改完几秒后自己消失，不占状态机、也不挡编辑 */
 function setNotice(text: string | null) {
   if (noticeTimer) {
