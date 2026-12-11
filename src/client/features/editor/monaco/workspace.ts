@@ -157,6 +157,8 @@ const probeFailures = new Map<string, number>()
  */
 const oversizeSeen = new Map<string, { size: number; mtimeMs: number }>()
 let noticeTimer: number | null = null
+/** 用户操作提示的静默期截止时间：这段时间内的后台提示一律丢弃（issue #11 第 4 条） */
+let noticeHoldUntil = 0
 
 const TABS_KEY = 'dsv:tabs.v1'
 
@@ -361,8 +363,16 @@ function detachSecondaryModel(key: string) {
   }
 }
 
+/** 提示来源：用户的显式操作有短暂优先权，不该被后台检查的提示立刻顶掉（issue #11 第 4 条） */
+type NoticeOrigin = 'user' | 'background'
+/** 用户操作提示的静默期：覆盖一次后台轮询（3s）并留出余量 */
+const NOTICE_HOLD_MS = 4000
+
 /** 临时提示：改完几秒后自己消失，不占状态机、也不挡编辑 */
-function setNotice(text: string | null) {
+function setNotice(text: string | null, origin: NoticeOrigin = 'background') {
+  // 实测「已取消保存全部」会在约 2s 后被后台的「磁盘已变更」覆盖：用户的直接反馈先占住一段时间
+  if (origin === 'background' && Date.now() < noticeHoldUntil) return
+  if (text !== null && origin === 'user') noticeHoldUntil = Date.now() + NOTICE_HOLD_MS
   if (noticeTimer) {
     window.clearTimeout(noticeTimer)
     noticeTimer = null
@@ -641,16 +651,31 @@ function markConflict(key: string, info: { size: number; mtimeMs: number; delete
 type DiskCheck = { result: 'unchanged' | 'reloaded' | 'conflict' | 'error'; notice?: string; fresh?: boolean }
 
 /**
+ * `force` 越过失败退避（用户点开文件 = 明确要看现在的磁盘内容）；
+ * `followUp` 只用于「在途那轮结束后补跑一次」，避免 checkTab 自我递归。
+ */
+type CheckOptions = { force?: boolean; followUp?: boolean }
+
+/**
  * 同一个 key 同时只跑一份检查：`openEntry` 的显式检查与后台那一轮可能撞在一起，
  * 两份 stat/read 都通过身份校验后各写一次 `setValue`，旧响应后到就会闪回上一版。
  */
 const inflightChecks = new Map<string, Promise<DiskCheck>>()
 
-function checkTab(key: string, options: { force?: boolean } = {}): Promise<DiskCheck> {
+function checkTab(key: string, options: CheckOptions = {}): Promise<DiskCheck> {
   const running = inflightChecks.get(key)
-  if (running) return running
+  if (running) {
+    // 显式点开文件带的 force 不能被在途那轮吞掉：那一轮可能正处在失败退避里，
+    // 直接复用它等于把 force 丢掉（issue #11 N5）。等它收尾后补一次强制检查。
+    if (!options.force || options.followUp) return running
+    return running.then(
+      () => checkTab(key, { force: true, followUp: true }),
+      () => checkTab(key, { force: true, followUp: true })
+    )
+  }
   const run = runCheckTab(key, options).finally(() => {
-    inflightChecks.delete(key)
+    // 补跑的强制检查可能已经登记成新的在途任务：只清理自己那一份
+    if (inflightChecks.get(key) === run) inflightChecks.delete(key)
   })
   inflightChecks.set(key, run)
   return run
@@ -665,7 +690,7 @@ function checkTab(key: string, options: { force?: boolean } = {}): Promise<DiskC
  * 已知限制：远程工作区的 mtime 只有秒级（宿主 remote-fs 用秒 × 1000），
  * 同一秒内、大小不变的两次写入判定不出来。
  */
-async function runCheckTab(key: string, options: { force?: boolean } = {}): Promise<DiskCheck> {
+async function runCheckTab(key: string, options: CheckOptions = {}): Promise<DiskCheck> {
   const tab = tabOf(key)
   const model = models.get(key)
   if (!tab || tab.kind !== 'file' || !model) return { result: 'unchanged' }
@@ -712,10 +737,8 @@ async function runCheckTab(key: string, options: { force?: boolean } = {}): Prom
   // stat 期间标签可能被关掉、模型可能已销毁：Monaco 的版本号 getter 会 assert，读之前必须校验
   if (models.get(key) !== model || model.isDisposed?.() || !tabOf(key)) return { result: 'unchanged' }
 
-  // 上一个确认超大的磁盘版本还是这一份：连 2 MiB 都不必再读一遍
-  const oversize = oversizeSeen.get(key)
-  if (sameVersion(oversize, { size, mtimeMs })) return { result: 'unchanged' }
-
+  // 「磁盘回到模型基线」必须排在超大文件短路之前（issue #11 N6）：这一步只比两个数字、没有 IO，
+  // 放前面才能保证「超大 + 冲突态 + 磁盘回退」时冲突标记一定被清掉。
   const base = baseInfo.get(key)
   if (sameVersion(base, { size, mtimeMs })) {
     // 磁盘又回到模型基于的版本（外部改动被撤销、被删的文件又回来了）：冲突标记不再成立
@@ -725,6 +748,10 @@ async function runCheckTab(key: string, options: { force?: boolean } = {}): Prom
     }
     return { result: 'unchanged' }
   }
+
+  // 上一个确认超大的磁盘版本还是这一份：连 2 MiB 都不必再读一遍
+  const oversize = oversizeSeen.get(key)
+  if (sameVersion(oversize, { size, mtimeMs })) return { result: 'unchanged' }
 
   if (model.getAlternativeVersionId() !== savedVersion.get(key)) {
     return { result: 'conflict', fresh: markConflict(key, { size, mtimeMs }) }
@@ -867,7 +894,7 @@ async function reloadTabFromDisk(key: string): Promise<boolean> {
     }
     applyDiskText(key, file.text, { size: file.size, mtimeMs: file.mtimeMs ?? 0 })
     setStatus('ready', null)
-    setNotice(`已重新加载 ${tab.name}`)
+    setNotice(`已重新加载 ${tab.name}`, 'user')
     return true
   } catch (error) {
     // 删除态不从 TabBar 提供入口，但命令面板和右键菜单仍可能走到这里：给一句人话
@@ -885,6 +912,9 @@ async function reloadTabFromDisk(key: string): Promise<boolean> {
   }
 }
 
+/** 批量保存的聚合确认可能停留很久：超过这个年龄的探测结果不能当作「写盘前的现状」（issue #11 N4） */
+const PROBE_MAX_AGE_MS = 5000
+
 /**
  * 保存一个标签（模块内部实现，公共入口只有 `workspace.save` / `workspace.saveAll`）。
  *
@@ -898,19 +928,26 @@ async function reloadTabFromDisk(key: string): Promise<boolean> {
  *
  * @param options.confirm 是否弹覆盖确认（`saveAll` 在外面聚合问过一次，这里传 false）
  * @param options.probe 复用调用方刚做过的探测，避免批量保存对每个文件探两次
+ * @param options.probedAt 那次探测的时间戳；超过 `PROBE_MAX_AGE_MS` 就不再复用它
+ * @param options.confirmed 该文件是否已在聚合确认里被用户点名同意覆盖
  * @returns 是否写盘成功（干净标签按磁盘重载也算成功）
  */
-async function saveTab(key: string, options: { confirm: boolean; probe?: DiskProbe }): Promise<boolean> {
+async function saveTab(
+  key: string,
+  options: { confirm: boolean; probe?: DiskProbe; probedAt?: number; confirmed?: boolean }
+): Promise<boolean> {
   const model = models.get(key)
   const tab = tabOf(key)
   if (!model || !tab) return false
   if (tab.readOnly) {
     // 只读标签（超过 2 MiB 被截断）按保存不能静默无操作，否则用户以为存上了
-    setNotice(`${tab.name} 是只读标签（超过 2 MiB 已截断），不会写回`)
+    setNotice(`${tab.name} 是只读标签（超过 2 MiB 已截断），不会写回`, 'user')
     return false
   }
 
-  const probe = options.probe ?? (await probeDisk(tab.path))
+  // 探测结果过期（用户在聚合确认弹窗上停留太久）就重探一次：写盘闸门只认「此刻」的磁盘状态
+  const stale = options.probedAt !== undefined && Date.now() - options.probedAt > PROBE_MAX_AGE_MS
+  const probe = options.probe && !stale ? options.probe : await probeDisk(tab.path)
   if (probe.kind === 'unknown') {
     setStatus('error', `无法确认磁盘版本，已取消保存：${probe.message}`)
     return false
@@ -919,6 +956,12 @@ async function saveTab(key: string, options: { confirm: boolean; probe?: DiskPro
   const changed = diskChanged(base, probe)
   // 没有可信 mtime 时，别说成「已被外部修改」——我们其实不知道
   const unknownVersion = probe.kind === 'file' && ((base?.mtimeMs ?? 0) <= 0 || probe.mtimeMs <= 0)
+  // 聚合确认用的是过期探测，而这个文件在等待期间又被改过、又不在用户确认过的名单里：
+  // 宁可跳过并说明，也不按「已经确认」静默覆盖（issue #11 N4）
+  if (changed && !options.confirm && stale && !options.confirmed) {
+    setNotice(`${tab.name} 在确认之后又被修改，本次跳过`, 'user')
+    return false
+  }
   if (!changed && !tab.dirty) return false
 
   // 文件已经不在：只有脏标签才有「重建」的意义，干净标签按保存不该复活被删掉的文件
@@ -939,7 +982,7 @@ async function saveTab(key: string, options: { confirm: boolean; probe?: DiskPro
           ? `${tab.name} 的磁盘版本无法确认是否被改过（拿不到修改时间），继续保存可能覆盖外部改动。确定保存？`
           : `${tab.name} 在磁盘上已被外部修改，继续保存会覆盖这些改动（也可以先「从磁盘重新加载」放弃自己的修改）。确定覆盖？`
     if (!window.confirm(message)) {
-      setNotice('已取消保存：磁盘内容与打开时不同')
+      setNotice('已取消保存：磁盘内容与打开时不同', 'user')
       return false
     }
   }
@@ -1294,9 +1337,9 @@ export const workspace = {
       // 点同一个文件也该看到磁盘上的新内容，脏标签则只会多一个冲突标记。
       // 反馈与轮询路径一致：点开也能看到「已重新加载 / 磁盘已变更」
       const check = await checkTab(key, { force: true })
-      if (check.notice) setNotice(check.notice)
-      else if (check.result === 'reloaded') setNotice(`已重新加载 ${entry.name}`)
-      else if (check.result === 'conflict') setNotice(`${entry.name} 在磁盘上已变更，保存前会再次确认`)
+      if (check.notice) setNotice(check.notice, 'user')
+      else if (check.result === 'reloaded') setNotice(`已重新加载 ${entry.name}`, 'user')
+      else if (check.result === 'conflict') setNotice(`${entry.name} 在磁盘上已变更，保存前会再次确认`, 'user')
       return
     }
 
@@ -1579,32 +1622,47 @@ export const workspace = {
     if (dirty.length === 0) return
 
     const probes = new Map<string, DiskProbe>()
+    const probesAt = new Map<string, number>()
     const risky: string[] = []
+    const riskyKeys = new Set<string>()
     for (const tab of dirty) {
       const probe = await probeDisk(tab.path)
       probes.set(tab.key, probe)
+      probesAt.set(tab.key, Date.now())
       if (probe.kind === 'unknown') {
         setStatus('error', `无法确认 ${tab.name} 的磁盘版本，已取消保存全部`)
         return
       }
-      if (diskChanged(baseInfo.get(tab.key), probe)) risky.push(tab.name)
+      if (diskChanged(baseInfo.get(tab.key), probe)) {
+        risky.push(tab.name)
+        riskyKeys.add(tab.key)
+      }
     }
     if (risky.length > 0) {
       const ok = window.confirm(
         `${risky.length} 个文件可能已被外部修改（或无法确认版本），继续保存会覆盖/重新创建它们。确定保存全部？`
       )
       if (!ok) {
-        setNotice('已取消保存全部')
+        setNotice('已取消保存全部', 'user')
         return
       }
     }
 
     let saved = 0
     for (const tab of dirty) {
-      // 上面已聚合确认过，探测结果也一并复用
-      if (await saveTab(tab.key, { confirm: false, probe: probes.get(tab.key) })) saved += 1
+      // 上面已聚合确认过，探测结果一并复用；probedAt 让 saveTab 能判断这份结果是否已经过期
+      const ok = await saveTab(tab.key, {
+        confirm: false,
+        probe: probes.get(tab.key),
+        probedAt: probesAt.get(tab.key),
+        confirmed: riskyKeys.has(tab.key)
+      })
+      if (ok) saved += 1
     }
-    setNotice(saved === dirty.length ? `已保存 ${saved} 个文件` : `已保存 ${saved} / ${dirty.length} 个文件`)
+    setNotice(
+      saved === dirty.length ? `已保存 ${saved} 个文件` : `已保存 ${saved} / ${dirty.length} 个文件`,
+      'user'
+    )
   },
 
   /** 关闭全部标签（有脏文件时确认一次） */
