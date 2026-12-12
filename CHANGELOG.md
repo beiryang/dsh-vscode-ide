@@ -10,6 +10,16 @@ Unreleased entries accumulate under `## Unreleased` and are folded into the vers
 Version format: `MAJOR.MINOR.PATCH` where **PATCH starts at 10** (10, 11, 12 … 99) and always has two digits.
 When patch reaches 99 the minor is bumped and patch restarts at 10 (`1.1.99` → `1.2.10`).
 
+## Unreleased
+
+### Fixed
+
+- 适配 DSH 0.3.0：`engines.dsh` 从 `>=0.1.3-alpha.2 <0.3.0-0` 放宽到 `<0.4.0-0`。此前 0.3.0 会把整个 bundle
+  判成 `incompatible-version` 直接跳过，插件在 0.3.0 上完全不加载
+- 侧栏入口不再触发 `layout.selectPanel: main panel "dsv.launcher" is not registered`：本插件是自绘窗口，
+  没有 main 槽位，而 0.3.0 的侧栏会把每一行都当成主面板去选中。入口按钮改为拦住冒泡；入口位置设为
+  「会话顶部」或「关闭」时不再注册侧栏那一行（此前会留下一个点了就报错的空行）
+
 ## 1.1.14 — 2026.12.11
 
 ### Fixed

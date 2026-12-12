@@ -66,7 +66,12 @@ export function Launcher() {
             'data-primary': 'true',
             'data-open': state.open ? 'true' : 'false',
             title: title(state.open),
-            onClick: toggleWorkbench
+            // 侧栏的每一行都会被宿主当成 main panel 去选中（layout.selectPanel），
+            // 而本插件是自绘窗口、没有 main 槽位；拦住冒泡，别让那一行被当成面板切换。
+            onClick: (event: React.MouseEvent) => {
+              event.stopPropagation()
+              toggleWorkbench()
+            }
           },
           SHORT_NAME
         )
@@ -76,7 +81,10 @@ export function Launcher() {
             className: 'dsv-nav-entry',
             'data-open': state.open ? 'true' : 'false',
             title: title(state.open),
-            onClick: toggleWorkbench
+            onClick: (event: React.MouseEvent) => {
+              event.stopPropagation()
+              toggleWorkbench()
+            }
           },
           ICON,
           h('span', { className: 'dsv-nav-text' }, SHORT_NAME)
