@@ -10,6 +10,14 @@ Unreleased entries accumulate under `## Unreleased` and are folded into the vers
 Version format: `MAJOR.MINOR.PATCH` where **PATCH starts at 10** (10, 11, 12 … 99) and always has two digits.
 When patch reaches 99 the minor is bumped and patch restarts at 10 (`1.1.99` → `1.2.10`).
 
+## 1.1.16 — 2026.12.15
+
+### Fixed
+
+- 侧栏入口不再触发 `layout.selectPanel: main panel "dsv.launcher" is not registered`：本插件是自绘窗口，
+  没有 main 槽位，而 0.3.0 的侧栏会把每一行都当成主面板去选中。入口按钮改为拦住冒泡；入口位置设为
+  「会话顶部」或「关闭」时不再注册侧栏那一行（此前会留下一个点了就报错的空行）（#15，chenkai2）
+
 ## 1.1.15 — 2026.12.15
 
 ### Changed
