@@ -10,6 +10,19 @@ Unreleased entries accumulate under `## Unreleased` and are folded into the vers
 Version format: `MAJOR.MINOR.PATCH` where **PATCH starts at 10** (10, 11, 12 … 99) and always has two digits.
 When patch reaches 99 the minor is bumped and patch restarts at 10 (`1.1.99` → `1.2.10`).
 
+## 1.1.15 — 2026.12.15
+
+### Changed
+
+- 支持 DSH 0.3.0-rc.2：`engines.dsh` 上界从 `<0.3.0-0` 放宽到 `<0.4.0-0`（下界不变）。对照 0.3.0 的升级指南核过：
+  我们用的插槽（`sidebar.panellist` / `settings.section` / `conversation.session.header.actions` /
+  两处 `directoryFlow`）都还在；`connection.admit()` 仍是 `/api` 网关用的同一道准入（内部改为
+  `isTrustedRequest` + 认证服务）；`webStartup` / `webRuntime` 已移除，信任判定自动走 `admit` 回落；
+  `webServer.register` 新默认 `auth: 'required'`，我们沿用默认 —— 从 DSH 页面发起的同源请求带 Peer，不受影响
+- 客户端按 React 19 编译：`react` / `react-dom` 的 peer 范围改为 `^18.2.0 || ^19.3.1`，
+  `@types/react` / `@types/react-dom` 升到 19.3（DSH 0.2.3-alpha.2 起提供 React 19，不再支持 18）。
+  代码没有用 React 19 移除的 API，`tsc` 与构建通过
+
 ## 1.1.14 — 2026.12.11
 
 ### Fixed
