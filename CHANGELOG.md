@@ -26,6 +26,8 @@ When patch reaches 99 the minor is bumped and patch restarts at 10 (`1.1.99` →
 - 没有会话时终端面板不再轮询 `api/roots`（宿主以 409 `no-workspace` 拒绝，控制台每次一条）
 - 老版本兜底：`connection.authentication` 是 0.2.2-rc.2 才有的子服务，0.2.2-rc.1 及更早的宿主上
   双 inject 永远不会触发；再保留一条只注入 `connection` 的回退，老宿主的 `admit` 判定不受影响
+- 重启后（上次退出时窗口是开着的）标签没有恢复、并弹出「打开失败：当前会话没有工作区」：启动时的
+  标签恢复跑在 sessionId 同步之前，`api/read` 被宿主以 409 拒绝。现在等 sessionId 就绪后再恢复
 
 ## 1.1.16 — 2026.12.15
 
