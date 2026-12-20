@@ -43,6 +43,19 @@ export function getSessionId() {
 
 type ApiError = Error & { code?: string }
 
+/**
+ * 单次 Git 调用的定位参数。
+ *
+ * `gitDir` 是**相对工作区根的目录**（顶层仓库是 `''`），宿主按 `resolve(cwd, gitDir)` 定位仓库；
+ * 多仓库面板对每个仓库各传一份，调用点不再自己拼目录。
+ */
+export type GitTarget = { gitDir?: string }
+
+/** 把 GitTarget 转成请求体 */
+function gitArgs(target: GitTarget): Record<string, unknown> {
+  return { gitDir: target.gitDir ?? '' }
+}
+
 export async function call<T>(method: string, body: Record<string, unknown> = {}): Promise<T> {
   const response = await fetch(`${BASE}/api/${method}`, {
     method: 'POST',
@@ -109,43 +122,59 @@ export const api = {
     }>('search/content', options),
   write: (path: string, text: string, bom = false) => call<{ path: string; size: number; mtimeMs: number }>('write', { path, text, bom }),
   /** 在工作区里扫描 Git 仓库目录（相对路径，'' 表示工作区根） */
-  gitCandidates: (gitDir = '') => call<{ repos: string[]; remote: boolean }>('git/candidates', { gitDir }),
-  gitStatus: (gitDir = '') =>
+  gitCandidates: (target: GitTarget = {}) => call<{ repos: string[]; remote: boolean }>('git/candidates', gitArgs(target)),
+  /**
+   * 工作区里所有 Git 仓库。
+   *
+   * 宿主 `git/repos` 落地前会返回 400/404 或 `unknown-api`，调用方据此退回单仓库模式。
+   */
+  gitRepos: () =>
+    call<{
+      repos: Array<{ root: string; name?: string; gitDir?: string }>
+      truncated?: boolean
+      remote?: boolean
+    }>('git/repos'),
+  gitStatus: (target: GitTarget = {}) =>
     call<{
       root: string
       branch: string
       ahead: number
       behind: number
       changes: Array<{ path: string; absPath: string; code: string; staged: boolean; from?: string }>
-    }>('git/status', { gitDir }),
-  gitLog: (limit = 20, gitDir = '') =>
+    }>('git/status', gitArgs(target)),
+  gitLog: (limit = 20, target: GitTarget = {}) =>
     call<{
       root: string
       commits: Array<{ hash: string; full: string; author: string; when: string; subject: string; parents: string[]; refs: string }>
-    }>('git/log', { limit, gitDir }),
-  gitHead: (path: string, gitDir = '') =>
-    call<{ root: string; rel: string; text: string; exists: boolean }>('git/head', { path, gitDir }),
-  gitStage: (paths: string[], gitDir = '') => call<{ staged: number }>('git/stage', { paths, gitDir }),
-  gitUnstage: (paths: string[], gitDir = '') => call<{ unstaged: number }>('git/unstage', { paths, gitDir }),
-  gitStageAll: (gitDir = '') => call<{ ok: boolean }>('git/stageAll', { gitDir }),
-  gitUnstageAll: (gitDir = '') => call<{ ok: boolean }>('git/unstageAll', { gitDir }),
-  gitDiscard: (paths: string[], untracked: string[] = [], gitDir = '') =>
-    call<{ restored: number; removed: number }>('git/discard', { paths, untracked, gitDir }),
-  gitCommit: (message: string, gitDir = '') => call<{ output: string }>('git/commit', { message, gitDir }),
-  gitCommitInfo: (hash: string, gitDir = '') =>
+    }>('git/log', { limit, ...gitArgs(target) }),
+  gitHead: (path: string, target: GitTarget = {}) =>
+    call<{ root: string; rel: string; text: string; exists: boolean }>('git/head', { path, ...gitArgs(target) }),
+  gitStage: (paths: string[], target: GitTarget = {}) =>
+    call<{ staged: number }>('git/stage', { paths, ...gitArgs(target) }),
+  gitUnstage: (paths: string[], target: GitTarget = {}) =>
+    call<{ unstaged: number }>('git/unstage', { paths, ...gitArgs(target) }),
+  gitStageAll: (target: GitTarget = {}) => call<{ ok: boolean }>('git/stageAll', gitArgs(target)),
+  gitUnstageAll: (target: GitTarget = {}) => call<{ ok: boolean }>('git/unstageAll', gitArgs(target)),
+  gitDiscard: (paths: string[], untracked: string[] = [], target: GitTarget = {}) =>
+    call<{ restored: number; removed: number }>('git/discard', { paths, untracked, ...gitArgs(target) }),
+  gitCommit: (message: string, target: GitTarget = {}) =>
+    call<{ output: string }>('git/commit', { message, ...gitArgs(target) }),
+  gitCommitInfo: (hash: string, target: GitTarget = {}) =>
     call<{ hash: string; author: string; when: string; subject: string; refs: string; files: Array<{ status: string; path: string }> }>(
       'git/commit-info',
-      { hash, gitDir }
+      { hash, ...gitArgs(target) }
     ),
-  gitCommitFile: (hash: string, path: string, gitDir = '') =>
-    call<{ left: string; right: string; rel: string }>('git/commit-file', { hash, path, gitDir }),
-  gitCheckout: (ref: string, gitDir = '') => call<{ output: string }>('git/checkout', { ref, gitDir }),
-  gitCreateBranch: (name: string, ref: string, gitDir = '') =>
-    call<{ output: string }>('git/branch', { name, ref, gitDir }),
-  gitRevert: (ref: string, gitDir = '') => call<{ output: string }>('git/revert', { ref, gitDir }),
-  gitPull: (gitDir = '') => call<{ output: string }>('git/pull', { gitDir }),
-  gitFetch: (gitDir = '') => call<{ output: string }>('git/fetch', { gitDir }),
-  gitPush: (gitDir = '') => call<{ output: string }>('git/push', { gitDir }),
+  gitCommitFile: (hash: string, path: string, target: GitTarget = {}) =>
+    call<{ left: string; right: string; rel: string }>('git/commit-file', { hash, path, ...gitArgs(target) }),
+  gitCheckout: (ref: string, target: GitTarget = {}) =>
+    call<{ output: string }>('git/checkout', { ref, ...gitArgs(target) }),
+  gitCreateBranch: (name: string, ref: string, target: GitTarget = {}) =>
+    call<{ output: string }>('git/branch', { name, ref, ...gitArgs(target) }),
+  gitRevert: (ref: string, target: GitTarget = {}) =>
+    call<{ output: string }>('git/revert', { ref, ...gitArgs(target) }),
+  gitPull: (target: GitTarget = {}) => call<{ output: string }>('git/pull', gitArgs(target)),
+  gitFetch: (target: GitTarget = {}) => call<{ output: string }>('git/fetch', gitArgs(target)),
+  gitPush: (target: GitTarget = {}) => call<{ output: string }>('git/push', gitArgs(target)),
   /** 新建 SSH 终端；ssh 省略时用当前远程工作区的元数据 */
   termOpen: (
     cols: number,
