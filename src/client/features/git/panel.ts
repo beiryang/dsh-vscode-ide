@@ -12,15 +12,15 @@ export const POLL_INTERVAL_MS = 5000
 /** 折叠着的仓库每轮最多探测几个（按轮转切片，保证每个迟早轮到） */
 export const POLL_COLLAPSED_PER_TICK = 5
 
-/** 错误/占位块的标题：按宿主的 code 说真话，绝不把所有失败都叫「不是 Git 仓库」 */
-/** 扫描被截断时的说明：没有仓库时是失败/超时，有仓库时才是「太多」 */
-export function scanNote(repos: number, truncated: boolean): string | null {
+/** 扫描被截断时的说明：**真正扫到**的仓库数为 0 时是失败/超时，否则才是「太多」 */
+export function scanNote(discovered: number, truncated: boolean): string | null {
   if (!truncated) return null
-  return repos === 0
+  return discovered === 0
     ? '没有扫到仓库：扫描失败或超时，可以重试，或直接钉住仓库目录。'
     : '仓库太多，宿主只返回了一部分；可以钉住关心的仓库。'
 }
 
+/** 错误/占位块的标题：按宿主的 code 说真话，绝不把所有失败都叫「不是 Git 仓库」 */
 export function statusTitle(status: RepoStatus, remote: boolean): string {
   switch (status.code) {
     case 'git-dubious-ownership':
@@ -33,8 +33,6 @@ export function statusTitle(status: RepoStatus, remote: boolean): string {
       return '这个仓库不在工作区内'
     case 'bad-argument':
       return 'Git 请求的参数不合法'
-    case 'bad-root':
-      return '这个目录打不开'
     case 'no-repo':
       return remote ? '当前远程目录不是 Git 仓库' : '当前目录不是 Git 仓库'
     default:
@@ -57,8 +55,6 @@ export function statusHint(status: RepoStatus, remote: boolean): string {
         : '宿主只允许在工作区内执行 Git：把钉子改成工作区里的目录。'
     case 'bad-argument':
       return '宿主拒绝了这次请求：检查仓库路径（远端只接受工作区内路径，不能含 ..）、分支名或提交号是不是写错了。'
-    case 'bad-root':
-      return '目录可能被删除或改过名，重新钉住一次即可。'
     case 'no-repo':
       return remote
         ? '把工作区指到仓库根目录，或钉住服务器上某个子目录作为仓库。'
@@ -110,6 +106,8 @@ export function pollTargets(input: PollInput): { keys: string[]; cursor: number 
   if (input.primaryKey !== null) push(input.primaryKey)
   const folded: string[] = []
   for (const repo of input.repos) {
+    // 主仓库已经在集合里：再进轮转切片只会白占一个名额（它每轮都会探）
+    if (repo.key === input.primaryKey) continue
     if (input.expanded(repo)) push(repo.key)
     else folded.push(repo.key)
   }
