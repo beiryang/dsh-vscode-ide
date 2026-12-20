@@ -126,7 +126,13 @@ export const api = {
   /**
    * 工作区里所有 Git 仓库。
    *
-   * 宿主 `git/repos` 落地前会返回 400/404 或 `unknown-api`，调用方据此退回单仓库模式。
+   * 本地：每项只有 `root`（仓库绝对路径）与可选的 `name`，`remote` 为 false；
+   * 寻址基准就是会话 cwd，客户端按 `root` 与它算相对目录。
+   * 远端：`remote` 为 true，每项额外带 `gitDir`（相对 remoteRoot 的目录，顶层仓库是 `''`），
+   * 此时 `root` 是服务器上的绝对路径、只作展示 —— 后续调用一律传 `{ gitDir }`。
+   *
+   * 宿主 `git/repos` 落地前会返回 400/404 或 `unknown-api`，调用方据此退回单仓库模式；
+   * 远端扫描还没实现时返回 `{ repos: [], remote: true }`，同样退回单仓库模式。
    */
   gitRepos: () =>
     call<{
@@ -137,6 +143,8 @@ export const api = {
   gitStatus: (target: GitTarget = {}) =>
     call<{
       root: string
+      /** 远端仓库在服务器上的绝对路径（宿主可能不给；只作展示） */
+      repoRoot?: string
       branch: string
       ahead: number
       behind: number
