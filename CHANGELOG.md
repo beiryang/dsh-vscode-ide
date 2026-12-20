@@ -10,6 +10,31 @@ Unreleased entries accumulate under `## Unreleased` and are folded into the vers
 Version format: `MAJOR.MINOR.PATCH` where **PATCH starts at 10** (10, 11, 12 … 99) and always has two digits.
 When patch reaches 99 the minor is bumped and patch restarts at 10 (`1.1.99` → `1.2.10`).
 
+## Unreleased
+
+### Added
+
+- **Open a folder that is not the session workspace.** `?folder=<absolute path>` points the Code Space
+  workbench at that directory on load; the title bar and the command palette also have **Open Folder**
+  (DSH's directory picker). Precedence is the link, then the folder chosen for this session, then the
+  session workspace. A path that cannot be opened (missing, not a directory, no permission) shows a banner
+  and falls back to the next source, keeping the URL argument.
+- Any `api/*` request may name its own `root`; the host checks it is an absolute path, exists, is a
+  directory and uses its real path before resolving against it — there is no path whitelist
+  ([ADR-0001](docs/adr/0001-client-supplied-root.md)). `.remote-ssh` workspaces are the exception: a root
+  must live inside the current remote workspace.
+- `GLOSSARY.md` defines Folder, Root, Workspace, Link Folder and Remembered Folder; `docs/adr/0002` records
+  that opening a folder does not register or switch a DSH workspace.
+
+### Changed
+
+- Switching folders closes tabs outside the new root, keeping their drafts; a tab over the 512KB draft
+  limit stays open and the notice says so. Sessions that switch root follow the new one without a modal
+  (the session already changed) and show a non-blocking notice instead.
+- `git/status` resolved porcelain paths against the repository root, which is wrong once the root is a
+  subdirectory of a repository; it now strips the `rev-parse --show-prefix` prefix like the remote side
+  already did.
+
 ## 1.1.16 — 2026.12.15
 
 ### Fixed
