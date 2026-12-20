@@ -10,6 +10,23 @@ Unreleased entries accumulate under `## Unreleased` and are folded into the vers
 Version format: `MAJOR.MINOR.PATCH` where **PATCH starts at 10** (10, 11, 12 … 99) and always has two digits.
 When patch reaches 99 the minor is bumped and patch restarts at 10 (`1.1.99` → `1.2.10`).
 
+## 1.1.17 — 2026.12.20
+
+### Fixed
+
+- 用 `cordis.patch.yml` 的 `connection.config.trustedHosts` 声明可信域的部署上，`/remote-ssh/api/*`
+  一律 403 `untrusted host`：宿主准入的兜底从未生效——`ctx.inject(['connection'])` 不够，cordis 在
+  `connection.admit()` 内部解析嵌套服务时抛 `without inject` 被 `catch` 吞成 null，于是只看得到
+  `--trusted-host`。改为同时 inject `connection.authentication`；拿不到准入时告警一次（并落
+  `~/.dsh/code-space-remote.log`），`trustedHosts` 采样补上 `connection.trustedHosts` 这一档
+- 解析不到 `@deepseek-ai/dsh-tools` 的机器上内置远程层整层挂载失败（路由 404）：`defineTool` 改为
+  可选导入，缺包时只跳过模型工具注册
+- 启动时不再探测远程连接（`listProfiles` 改由打开「远程」面板时拉取）：反向代理部署上该接口不可达，
+  每次加载都在控制台留一条错误
+- 没有会话时终端面板不再轮询 `api/roots`（宿主以 409 `no-workspace` 拒绝，控制台每次一条）
+- 老版本兜底：`connection.authentication` 是 0.2.2-rc.2 才有的子服务，0.2.2-rc.1 及更早的宿主上
+  双 inject 永远不会触发；再保留一条只注入 `connection` 的回退，老宿主的 `admit` 判定不受影响
+
 ## 1.1.16 — 2026.12.15
 
 ### Fixed
