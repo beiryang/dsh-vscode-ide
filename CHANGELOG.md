@@ -12,13 +12,36 @@ When patch reaches 99 the minor is bumped and patch restarts at 10 (`1.1.99` →
 
 ## 1.1.17 — 2026.12.20
 
+### Added
+
+- **Open a folder that is not the session workspace.** `?folder=<absolute path>` points the Code Space
+  workbench at that directory on load; the title bar and the command palette also have **Open Folder**
+  (DSH's directory picker). Precedence is the link, then the folder chosen for this session, then the
+  session workspace. A path that cannot be opened (missing, not a directory, no permission) shows a banner
+  and falls back to the next source, keeping the URL argument.（#18，chenkai2）
+- Any `api/*` request may name its own `root`; the host checks it is an absolute path, exists, is a
+  directory and uses its real path before resolving against it — there is no path whitelist
+  ([ADR-0001](docs/adr/0001-client-supplied-root.md)). `.remote-ssh` workspaces are the exception: a root
+  must live inside the current remote workspace.
+- `GLOSSARY.md` defines Folder, Root, Workspace, Link Folder and Remembered Folder; `docs/adr/0002` records
+  that opening a folder does not register or switch a DSH workspace.
+
+### Changed
+
+- Switching folders closes tabs outside the new root, keeping their drafts; a tab over the 512KB draft
+  limit stays open and the notice says so. Sessions that switch root follow the new one without a modal
+  (the session already changed) and show a non-blocking notice instead.
+- `git/status` resolved porcelain paths against the repository root, which is wrong once the root is a
+  subdirectory of a repository; it now strips the `rev-parse --show-prefix` prefix like the remote side
+  already did.
+
 ### Fixed
 
 - 用 `cordis.patch.yml` 的 `connection.config.trustedHosts` 声明可信域的部署上，`/remote-ssh/api/*`
   一律 403 `untrusted host`：宿主准入的兜底从未生效——`ctx.inject(['connection'])` 不够，cordis 在
   `connection.admit()` 内部解析嵌套服务时抛 `without inject` 被 `catch` 吞成 null，于是只看得到
   `--trusted-host`。改为同时 inject `connection.authentication`；拿不到准入时告警一次（并落
-  `~/.dsh/code-space-remote.log`），`trustedHosts` 采样补上 `connection.trustedHosts` 这一档
+  `~/.dsh/code-space-remote.log`），`trustedHosts` 采样补上 `connection.trustedHosts` 这一档（#16）
 - 解析不到 `@deepseek-ai/dsh-tools` 的机器上内置远程层整层挂载失败（路由 404）：`defineTool` 改为
   可选导入，缺包时只跳过模型工具注册
 - 启动时不再探测远程连接（`listProfiles` 改由打开「远程」面板时拉取）：反向代理部署上该接口不可达，
