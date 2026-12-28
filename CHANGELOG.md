@@ -10,6 +10,15 @@ Unreleased entries accumulate under `## Unreleased` and are folded into the vers
 Version format: `MAJOR.MINOR.PATCH` where **PATCH starts at 10** (10, 11, 12 … 99) and always has two digits.
 When patch reaches 99 the minor is bumped and patch restarts at 10 (`1.1.99` → `1.2.10`).
 
+## 1.1.18 — 2026.12.28
+
+### Changed
+
+- 支持 DSH 0.4.0-rc.1：`engines.dsh` 上界从 `<0.4.0-0` 放宽到 `<0.5.0-0`（下界不变）。对照 0.3.0-rc.3 → 0.4.0-rc.1
+  的升级指南核过：我们用的五个插槽都还在；旧的点号关联服务键（`connection.authentication`）在 0.4.0 仍有
+  静默兼容（新写法是 `connection:authentication`，后续会移除）；workspace 改成「环境」后
+  `workspaceRegistry.resolveByPath()` 等我们调用的方法仍在；没有 import 受影响的 `@deepseek-ai/*` 包
+
 ## 1.1.17 — 2026.12.21
 
 ### Added
